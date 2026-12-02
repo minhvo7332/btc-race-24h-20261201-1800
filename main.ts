@@ -148,6 +148,31 @@ function settleFills(batch: Batch): void {
   }
 }
 
+/** A sell order when the close has hit the target or the stop, else []. */
+function exitPosition(
+  state: BarsState,
+  close: bigint,
+  qty: bigint,
+): OrderInput[] {
+  // One sell at a time; a rejected sell is re-sent on the next bar while
+  // its reason holds.
+  if (sellAwaiting !== null || entryFill === null) return [];
+  const target = (entryFill * BigInt(10_000 + targetBps)) / BPS;
+  const stop = (entryFill * BigInt(10_000 - stopBps)) / BPS;
+  if (close < target && close > stop) return [];
+  const id = state.clientId();
+  sellAwaiting = id;
+  return [
+    {
+      side: "sell",
+      symbol: SYMBOL,
+      qty,
+      max_slippage_bps: MAX_SLIPPAGE_BPS,
+      client_id: id,
+    },
+  ];
+}
+
 function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   settleFills(batch);
 
@@ -161,29 +186,19 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   const held = state.positions.get(SYMBOL);
   const qty = held === undefined ? 0n : held.qty;
 
-  // Holding: exit at the target, at the stop, or not at all. One sell at a
-  // time; a rejected sell is re-sent on the next bar while its reason holds.
-  if (qty > 0n) {
-    if (sellAwaiting !== null || entryFill === null) return [];
-    const target = (entryFill * BigInt(10_000 + targetBps)) / BPS;
-    const stop = (entryFill * BigInt(10_000 - stopBps)) / BPS;
-    if (close >= target || close <= stop) {
-      const id = state.clientId();
-      sellAwaiting = id;
-      return [
-        {
-          side: "sell",
-          symbol: SYMBOL,
-          qty,
-          max_slippage_bps: MAX_SLIPPAGE_BPS,
-          client_id: id,
-        },
-      ];
-    }
-    return [];
-  }
+  // Holding: exit at the target, at the stop, or not at all.
+  if (qty > 0n) return exitPosition(state, close, qty);
 
   // Flat: never stack buys; never trade past the limits.
+  return tryEnter(state, close, scored);
+}
+
+/** Flat-entry decision: primary crash-bounce, then the time fallback. */
+function tryEnter(
+  state: BarsState,
+  close: bigint,
+  scored: number,
+): OrderInput[] {
   if (buyAwaiting !== null) return [];
   if (roundTrips >= MAX_TRADES || scored > ENTRY_CUTOFF || scored < 0) {
     return [];
@@ -207,11 +222,7 @@ function onBatch(state: BarsState, batch: Batch): OrderInput[] {
   ) {
     const hi = trailingHigh(FALLBACK_WINDOW);
     if (isFlush(close, hi, FALLBACK_FLUSH_BPS)) {
-      return openPosition(
-        state,
-        FALLBACK_TARGET_BPS,
-        FALLBACK_STOP_BPS,
-      );
+      return openPosition(state, FALLBACK_TARGET_BPS, FALLBACK_STOP_BPS);
     }
   }
 
